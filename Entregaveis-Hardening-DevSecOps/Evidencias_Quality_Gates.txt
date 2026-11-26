@@ -1,0 +1,287 @@
+=======================================================================================================
+REGISTRO DE EVIDÊNCIAS – HARDENING & QUALITY GATES
+Atividade Avaliativa Prática: Hardening de Contêineres e Quality Gate em IaC
+Disciplina .................................................... DevSecOps e Segurança em Infraestrutura
+Acadêmicos .......................................................... Diego Davi Kotz e Igor Rosa Silva
+Professor ...................................................................... Jeferson Eduardo Guido
+Projeto ............................... Frontend (Nginx) + Backend (Node.js) + SQLite em volume nomeado
+=======================================================================================================
+
+AMBIENTE DE EXECUÇÃO
+-------------------------------------------------------------------------------------------------------
+Node.js ...................................................................................... v24.15.0
+Docker ......................................................................................... 29.3.1
+Docker Compose ................................................................................. v5.1.1
+Hadolint ..................................................................... hadolint/hadolint:latest
+                                sha256:32dac94127fd60b7b7e3fbfc65e1383b9b5e25c9bfd7b8536de7a539fe68a12d
+Sistema .................................................................... Windows + Git Bash (MSYS2)
+
+Nota técnica: no Git Bash é obrigatório prefixar MSYS_NO_PATHCONV=1 nos comandos que recebem caminhos 
+absolutos; caso contrário o shell converte /app para
+C:/Program Files/Git/app e o resultado perde validade.
+
+
+=======================================================================================================
+SEÇÃO 3.1 – ETAPA 1: DOCKERFILE BLINDADO (api/Dockerfile)
+=======================================================================================================
+
+Especificação do arquivo:
+
+    FROM node:22-alpine
+    WORKDIR /app
+    RUN addgroup -g 10001 appgroup && \
+        adduser -u 10001 -G appgroup -D -h /app appuser
+    COPY package*.json ./
+    RUN npm ci --omit=dev && \
+        npm cache clean --force
+    COPY --chown=appuser:appgroup . .
+    RUN mkdir -p /app/data && \
+        chown -R appuser:appgroup /app/data
+    ENV NPM_CONFIG_CACHE=/tmp/.npm
+    USER 10001:10001
+    EXPOSE 3000
+    CMD ["npm", "start"]
+
+Requisitos atendidos:
+[x] Imagem base enxuta e oficial ................................ node:22-alpine, tag fixa, sem latest
+[x] Grupo de sistema dedicado ............................................. addgroup -g 10001 appgroup
+[x] Usuário não privilegiado .................... adduser -u 10001 appuser (-D: sem senha e sem shell)
+[x] Isolamento do diretório de dados ..................... mkdir -p /app/data + chown appuser:appgroup
+[x] Instrução USER ativa na execução final USER 10001:10001, declarado antes do CMD
+
+Especificações complementares de hardening:
+[x] COPY --chown=appuser:appgroup ................... dispensa chown posterior e evita camada com root
+[x] npm ci --omit=dev ....................... respeita o package-lock.json; exclui dependências de dev
+[x] CMD em formato JSON (exec form) .............. atende DL3025 e recebe sinais de parada diretamente
+[x] ENV NPM_CONFIG_CACHE=/tmp/.npm ................... cache do npm em tmpfs, compatível com read_only
+[x] .dockerignore em api/ ........................ node_modules, npm-debug.log, data, *.db, .git, .env
+
+
+=====================================================================================================
+SEÇÃO 3.2 – ETAPA 2: DOCKER-COMPOSE.YML COM PARÂMETROS DEFENSIVOS
+=====================================================================================================
+
+Especificação do serviço api:
+
+    services:
+      frontend:
+        image: nginx:alpine
+        container_name: frontend_nginx
+        ports:
+          - "80:80"
+        depends_on:
+          - api
+        restart: unless-stopped
+
+      api:
+        build:
+          context: ./api
+        container_name: backend_api
+        ports:
+          - "3000:3000"
+        restart: unless-stopped
+        read_only: true
+        volumes:
+          - sqlite_data:/app/data
+        tmpfs:
+          - /tmp
+        cap_drop:
+          - ALL
+        security_opt:
+          - no-new-privileges:true
+
+    volumes:
+      sqlite_data:
+        name: sqlite_volume_seguro
+
+Requisitos atendidos:
+[x] Sistema de arquivos raiz somente-leitura ..................................... read_only: true
+[x] Volume nomeado como única área gravável ................................ sqlite_data:/app/data
+[x] Remoção de privilégios de kernel ............................................... cap_drop: ALL
+[x] Bloqueio de elevação de privilégio ...................... security_opt: no-new-privileges:true
+[x] Área temporária em memória ....................................................... tmpfs: /tmp
+[x] Ausência de privileged: true ......................... deliberada, anularia os controles acima
+[x] Ausência de segredos em texto claro ................. nenhuma senha, token ou chave versionada
+[x] Ausência da chave version ............................. obsoleta e ignorada pelo Compose atual
+
+
+=================================================================================================
+SEÇÃO 3.3 – ETAPA 3: VALIDAÇÃO ESTÁTICA COM LINTER (HADOLINT)
+=================================================================================================
+
+Comando executado:
+$ MSYS_NO_PATHCONV=1 docker run --rm -i hadolint/hadolint < api/Dockerfile; echo $?
+
+Saída obtida:
+0
+
+Especificação do resultado:
+- Nenhuma linha de erro ou aviso foi impressa.
+- O valor 0 é o exit code do Hadolint, exposto pelo echo $?.
+- Em linters de IaC, exit code 0 significa ausência total de violações.
+- O arquivo foi interpretado sem erro de sintaxe, condição necessária para a
+  avaliação das regras DL30xx.
+
+Resultado: APROVADO — nenhuma violação nas regras aplicáveis.
+
+Registro de ajuste (rastreabilidade do gate):
+-------------------------------------------------------------------------------------------------
+Primeira execução:
+    -:29 DL3066 info: Non-numeric user-id may not be resolvable by host system
+    1
+
+Causa: a linha 29 declarava USER appuser (identificador nominal).
+Correção aplicada:
+    sed -i 's/^USER appuser$/USER 10001:10001/' api/Dockerfile
+
+Verificação:
+    $ grep -n "USER" api/Dockerfile
+    29:USER 10001:10001
+
+Reexecução: exit code 0.
+Conclusão: o Quality Gate foi executado e o manifesto corrigido até a aprovação.
+
+Regras relevantes atendidas:
+-------------------------------------------------------------------------------------------------
+DL3006/DL3007 ......... imagem base com tag explícita, sem latest ................ node:22-alpine
+DL3025 ................ CMD/ENTRYPOINT em formato JSON ..................... CMD ["npm", "start"]
+DL3020 ................ COPY em vez de ADD ............................ todas as cópias usam COPY
+DL3045 ................ COPY relativo exige WORKDIR ................ WORKDIR /app declarado antes
+DL3000 ................ WORKDIR com caminho absoluto ....................................... /app
+DL3008/DL3018 ......... não instalar pacotes sem versão .......................... nenhum apk add
+DL3066 ................ identificador de usuário numérico ...................... USER 10001:10001
+
+
+=================================================================================================
+SEÇÃO 4 – DEMONSTRAÇÃO E TESTES
+=================================================================================================
+
+Pré-requisito:
+$ docker compose up -d --build
+
+-------------------------------------------------------------------------------------------------
+4.1 Verificação da stack em execução
+-------------------------------------------------------------------------------------------------
+Comando:
+$ docker compose ps
+
+Saída obtida:
+NAME             IMAGE                                     STATUS         PORTS
+backend_api      entregaveis_hardening_devsecops_v01-api   Up 4 minutes   0.0.0.0:3000->3000/tcp
+frontend_nginx   nginx:alpine                              Up 4 minutes   0.0.0.0:80->80/tcp
+
+Resultado esperado: ambos os serviços ativos, sem reinício, já com os controles de
+hardening aplicados.
+
+Especificação: dois serviços em execução; os controles do compose não impediram a
+inicialização; ausência de warning de chave version obsoleta.
+
+------------------------------------------------------------------------------------------------
+4.2 Confirmação do usuário non-root
+------------------------------------------------------------------------------------------------
+Comando:
+$ docker exec -it backend_api whoami
+
+Saída obtida:
+appuser
+
+Resultado esperado: retorno appuser, nunca root.
+
+Especificação: o processo não roda como root; a diretiva USER 10001:10001 está
+ativa no contexto de execução final.
+
+------------------------------------------------------------------------------------------------
+4.3 Confirmação do sistema somente-leitura
+------------------------------------------------------------------------------------------------
+Comando:
+$ MSYS_NO_PATHCONV=1 docker exec -it backend_api touch /teste.txt
+
+Saída obtida:
+touch: /teste.txt: Read-only file system
+
+Resultado esperado: negativa de escrita com a mensagem Read-only file system.
+
+Especificação: a raiz do contêiner recusa escrita, comprovando read_only: true.
+A negativa é o comportamento esperado, não falha do teste.
+
+Nota técnica: sem MSYS_NO_PATHCONV=1 o Git Bash converte o caminho e o erro exibido
+passa a ser "touch: C:/Program Files/Git/teste.txt", que não comprova o controle.
+
+-----------------------------------------------------------------------------------------------
+4.4 Confirmação da gravação no volume do SQLite
+-----------------------------------------------------------------------------------------------
+Requisição disparada pelo Frontend (porta 80):
+$ curl -X POST http://127.0.0.1/api/registros \
+    -H "Content-Type: application/json" \
+    -d '{"titulo":"teste via frontend"}'
+
+Saída obtida:
+{"id":1,"titulo":"teste via frontend","criado_em":"2026-11-26 00:47:12"}
+
+Verificação do arquivo dentro do volume:
+$ MSYS_NO_PATHCONV=1 docker exec -it backend_api ls -la /app/data
+
+Saída obtida:
+total 20
+drwxr-sr-x    2 appuser  appgroup      4096 Nov 26 00:44 .
+drwxr-sr-x    1 appuser  appgroup      4096 Nov 26 00:44 ..
+-rw-r--r--    1 appuser  appgroup     12288 Nov 26 00:47 app.db
+
+Resultado esperado: gravações ocorrendo com sucesso em /app/data/app.db.
+
+Especificação:
+- app.db existe, cresce a cada requisição e pertence a appuser:appgroup.
+- O volume nomeado em /app/data contorna a restrição read_only da raiz: a escrita é
+  negada onde deve ser negada e permitida onde deve ser permitida.
+- A permissão drwxr-sr-x (bit "s") indica setgid herdado do volume.
+
+------------------------------------------------------------------------------------------------
+4.5 Identidade numérica do processo
+------------------------------------------------------------------------------------------------
+Comando:
+$ docker exec -it backend_api id
+
+Saída obtida:
+uid=10001(appuser) gid=10001(appgroup) groups=10001(appgroup)
+
+Resultado esperado: UID e GID numéricos iguais aos definidos no Dockerfile,
+garantindo que a posse de /app/data pertença ao mesmo usuário do processo.
+
+Especificação: é o elo entre o whoami (nome) e a posse do volume (dono appuser
+appgroup) — ambos são o mesmo UID 10001. Explica por que o SQLite grava sem root.
+
+------------------------------------------------------------------------------------------------
+4.6 Estrutura de diretórios do projeto entregue
+------------------------------------------------------------------------------------------------
+Comando:
+$ find . -maxdepth 2 -not -path "*/node_modules*" -not -path "*/.git*" | sort
+
+Saída obtida:
+.
+./api
+./api/.dockerignore
+./api/Dockerfile
+./api/package-lock.json
+./api/package.json
+./api/server.js
+./docker-compose.yml
+./Evidencias_Quality_Gates.txt
+./evidencias
+
+Especificação: o docker-compose.yml está na raiz; o Dockerfile e o .dockerignore
+estão em api/. Essa separação é o que garante o build context correto (./api).
+
+
+================================================================================================
+RESUMO DE CONFORMIDADE COM OS QUATRO ENTREGÁVEIS
+================================================================================================
+
+[x] api/Dockerfile blindado
+[x] docker-compose.yml com parâmetros defensivos
+[x] Registro do Hadolint aprovado
+[x] Registro dos testes whoami e touch /teste.txt
+
+
+===============================================================================================
+FIM DO REGISTRO DE EVIDÊNCIAS
+===============================================================================================

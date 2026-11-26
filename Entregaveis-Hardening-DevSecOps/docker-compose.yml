@@ -1,0 +1,45 @@
+services:
+  frontend:
+    image: nginx:alpine
+    container_name: frontend_nginx
+    ports:
+      - "80:80"
+    depends_on:
+      - api
+    restart: unless-stopped
+
+  api:
+    build:
+      context: ./api
+    container_name: backend_api
+    ports:
+      - "3000:3000"
+    restart: unless-stopped
+
+    # --------------------------------------------------------
+    # CONFIGURAÇÕES DE HARDENING E ARQUITETURA DEFENSIVA
+    # --------------------------------------------------------
+
+    # Sistema de arquivos raiz somente-leitura (imutabilidade do contêiner)
+    # Apenas o volume montado em /app/data permanece gravável
+    read_only: true
+
+    # Volume nomeado para persistência do SQLite (único ponto de escrita)
+    volumes:
+      - sqlite_data:/app/data
+
+    # Área temporária efêmera em memória (RAM) — necessária para Node.js e libs
+    tmpfs:
+      - /tmp
+
+    # Remove TODAS as capacidades do kernel Linux (princípio do menor privilégio)
+    cap_drop:
+      - ALL
+
+    # Impede elevação de privilégios via bits SUID/SGID ou setuid
+    security_opt:
+      - no-new-privileges:true
+
+volumes:
+  sqlite_data:
+    name: sqlite_volume_seguro
